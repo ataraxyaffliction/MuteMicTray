@@ -1,0 +1,37 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <Nullable>enable</Nullable>
+        <UseWindowsForms>true</UseWindowsForms>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+        <SelfContained>true</SelfContained>
+        <PublishSingleFile>true</PublishSingleFile>
+        <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
+        <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+        <PublishTrimmed>false</PublishTrimmed>
+        <DebugType>none</DebugType>
+        <DebugSymbols>false</DebugSymbols>
+        <ApplicationIcon>Assets\Icons\app.ico</ApplicationIcon>
+        <PublishDir>$(MSBuildProjectDirectory)\dist\</PublishDir>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <EmbeddedResource Include="Assets\Icons\*.ico" />
+    </ItemGroup>
+
+    <Target Name="CleanDistBeforeReleaseBuild" BeforeTargets="Build" Condition="'$(Configuration)' == 'Release'">
+        <RemoveDir Directories="$(MSBuildProjectDirectory)\dist" />
+        <MakeDir Directories="$(MSBuildProjectDirectory)\dist" />
+    </Target>
+
+    <Target Name="CopyReleaseBuildToDist" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+        <Copy
+            SourceFiles="$(TargetDir)$(AssemblyName).exe"
+            DestinationFiles="$(MSBuildProjectDirectory)\dist\$(AssemblyName).exe"
+            SkipUnchangedFiles="true" />
+    </Target>
+
+</Project>
