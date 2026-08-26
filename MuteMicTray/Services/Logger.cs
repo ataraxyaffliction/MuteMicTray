@@ -1,51 +1,60 @@
+using System.Diagnostics;
+
 namespace MuteMicTray.Services;
 
-public static class Logger
+internal static class Logger
 {
-#if DEBUG
+    private const long MaximumLogSize = 1024 * 1024;
     private static readonly object Sync = new();
-    private static readonly string LogPath;
+    private static readonly string LogDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "MuteMicTray");
+    private static readonly string LogPath = Path.Combine(LogDirectory, "log.txt");
+    private static readonly string PreviousLogPath = Path.Combine(LogDirectory, "log.previous.txt");
 
-    static Logger()
-    {
-        var appDataPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "MuteMicTray");
-
-        Directory.CreateDirectory(appDataPath);
-        LogPath = Path.Combine(appDataPath, "log.txt");
-    }
-#endif
-
+    [Conditional("DEBUG")]
     public static void Info(string message)
     {
-#if DEBUG
         Write("INFO", message);
-#endif
     }
 
+    [Conditional("DEBUG")]
     public static void Error(string message)
     {
-#if DEBUG
         Write("ERROR", message);
-#endif
     }
 
-    public static void Error(Exception ex, string message)
+    [Conditional("DEBUG")]
+    public static void Error(Exception exception, string message)
     {
-#if DEBUG
-        Write("ERROR", $"{message}{Environment.NewLine}{ex}");
-#endif
+        Write("ERROR", $"{message}{Environment.NewLine}{exception}");
     }
 
-#if DEBUG
     private static void Write(string level, string message)
     {
-        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {message}{Environment.NewLine}";
-        lock (Sync)
+        try
         {
-            File.AppendAllText(LogPath, line);
+            string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {message}{Environment.NewLine}";
+            lock (Sync)
+            {
+                Directory.CreateDirectory(LogDirectory);
+                RotateIfNeeded();
+                File.AppendAllText(LogPath, line);
+            }
+        }
+        catch
+        {
         }
     }
-#endif
+
+    private static void RotateIfNeeded()
+    {
+        FileInfo logFile = new(LogPath);
+        if (!logFile.Exists || logFile.Length < MaximumLogSize)
+        {
+            return;
+        }
+
+        File.Move(LogPath, PreviousLogPath, true);
+    }
 }

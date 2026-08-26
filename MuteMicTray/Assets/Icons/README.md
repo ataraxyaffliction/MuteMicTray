@@ -1,12 +1,9 @@
-Place tray icons here:
+# Icons
 
-- `tray-muted.ico`
-- `tray-unmuted.ico`
+- `app.ico` is compiled as the executable icon.
+- `tray-muted.ico` is embedded for the muted tray state.
+- `tray-unmuted.ico` is embedded for the unmuted tray state.
 
-Recommended format:
+Each ICO file should contain 16x16, 20x20, 24x24 and 32x32 images with 32-bit transparency.
 
-- Windows `.ico`
-- multi-size icon containing at least `16x16`, `20x20`, `24x24`, `32x32`
-- 32-bit with transparency
-
-The project copies `Assets/Icons/*.ico` to the output directory automatically.
+Tray icons are embedded as managed resources and loaded by `TrayApplicationContext`.

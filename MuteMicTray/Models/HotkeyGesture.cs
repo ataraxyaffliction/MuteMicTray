@@ -2,7 +2,7 @@ using MuteMicTray.Services;
 
 namespace MuteMicTray.Models;
 
-public sealed record HotkeyGesture(KeyModifiers Modifiers, Keys Key)
+internal sealed record HotkeyGesture(KeyModifiers Modifiers, Keys Key)
 {
     public static HotkeyGesture Empty { get; } = new(KeyModifiers.None, Keys.None);
 
@@ -13,7 +13,7 @@ public sealed record HotkeyGesture(KeyModifiers Modifiers, Keys Key)
             return string.Empty;
         }
 
-        var parts = new List<string>();
+        List<string> parts = [];
 
         if (Modifiers.HasFlag(KeyModifiers.Control))
         {

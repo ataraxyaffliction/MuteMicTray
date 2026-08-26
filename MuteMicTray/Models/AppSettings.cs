@@ -1,6 +1,6 @@
 namespace MuteMicTray.Models;
 
-public sealed record AppSettings(
+internal sealed record AppSettings(
     string? SelectedDeviceId,
     HotkeyGesture ToggleHotkey,
     HotkeyGesture MuteHotkey,

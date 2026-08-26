@@ -1,6 +1,6 @@
 namespace MuteMicTray.Models;
 
-public sealed class AudioMuteChangedEventArgs : EventArgs
+internal sealed class AudioMuteChangedEventArgs : EventArgs
 {
     public AudioMuteChangedEventArgs(string deviceId, bool isMuted, Guid eventContext)
     {

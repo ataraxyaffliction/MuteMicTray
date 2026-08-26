@@ -9,10 +9,21 @@ internal enum EDataFlow
     eAll
 }
 
+internal enum ERole
+{
+    eConsole,
+    eMultimedia,
+    eCommunications
+}
+
 [Flags]
 internal enum DeviceState : uint
 {
-    Active = 0x00000001
+    Active = 0x00000001,
+    Disabled = 0x00000002,
+    NotPresent = 0x00000004,
+    Unplugged = 0x00000008,
+    All = 0x0000000F
 }
 
 internal enum StorageMode : uint
@@ -33,7 +44,7 @@ internal static class PropertyKeys
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal readonly struct PropertyKey
+internal readonly struct PropertyKey : IEquatable<PropertyKey>
 {
     public PropertyKey(Guid fmtid, uint pid)
     {
@@ -43,6 +54,21 @@ internal readonly struct PropertyKey
 
     public readonly Guid fmtidField;
     public readonly uint pidField;
+
+    public bool Equals(PropertyKey other)
+    {
+        return fmtidField == other.fmtidField && pidField == other.pidField;
+    }
+
+    public override bool Equals(object? obj)
+    {
+        return obj is PropertyKey other && Equals(other);
+    }
+
+    public override int GetHashCode()
+    {
+        return HashCode.Combine(fmtidField, pidField);
+    }
 }
 
 [StructLayout(LayoutKind.Explicit)]
@@ -71,7 +97,7 @@ internal struct PropVariant : IDisposable
 
     public void Dispose()
     {
-        NativeMethods.PropVariantClear(ref this);
+        _ = NativeMethods.PropVariantClear(ref this);
     }
 }
 
@@ -100,16 +126,44 @@ internal interface IMMDeviceEnumerator
     int EnumAudioEndpoints(EDataFlow dataFlow, DeviceState stateMask, out IMMDeviceCollection devices);
 
     [PreserveSig]
-    int GetDefaultAudioEndpoint(EDataFlow dataFlow, int role, out IMMDevice endpoint);
+    int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice endpoint);
 
     [PreserveSig]
     int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string deviceId, out IMMDevice device);
 
     [PreserveSig]
-    int RegisterEndpointNotificationCallback(IntPtr client);
+    int RegisterEndpointNotificationCallback(IMMNotificationClient client);
 
     [PreserveSig]
-    int UnregisterEndpointNotificationCallback(IntPtr client);
+    int UnregisterEndpointNotificationCallback(IMMNotificationClient client);
+}
+
+[ComImport]
+[Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IMMNotificationClient
+{
+    [PreserveSig]
+    int OnDeviceStateChanged(
+        [MarshalAs(UnmanagedType.LPWStr)] string deviceId,
+        DeviceState newState);
+
+    [PreserveSig]
+    int OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+
+    [PreserveSig]
+    int OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+
+    [PreserveSig]
+    int OnDefaultDeviceChanged(
+        EDataFlow dataFlow,
+        ERole role,
+        [MarshalAs(UnmanagedType.LPWStr)] string? defaultDeviceId);
+
+    [PreserveSig]
+    int OnPropertyValueChanged(
+        [MarshalAs(UnmanagedType.LPWStr)] string deviceId,
+        PropertyKey key);
 }
 
 [ComImport]

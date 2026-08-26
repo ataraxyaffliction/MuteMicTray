@@ -4,15 +4,50 @@ using MuteMicTray.Models;
 
 namespace MuteMicTray.Services;
 
-public sealed class AudioDeviceService : IDisposable
+internal sealed class AudioDeviceService : IAudioDeviceService, IDisposable
 {
+    private const int AudclntDeviceInvalidated = unchecked((int)0x88890004);
+    private const int ErrorNotFound = unchecked((int)0x80070490);
     private readonly IMMDeviceEnumerator _deviceEnumerator;
-    private readonly Dictionary<string, DeviceBinding> _bindings = new(StringComparer.Ordinal);
+    private readonly EndpointNotificationCallback _notificationCallback;
+    private readonly Action<Action> _postToOwnerThread;
+    private readonly int _ownerThreadId;
+    private Dictionary<string, DeviceBinding> _bindings = new(StringComparer.Ordinal);
+    private string? _defaultCaptureDeviceId;
+    private int _bindingGeneration;
+    private int _disposeState;
+    private int _refreshPosted;
+    private bool _deviceSetIncomplete;
+    private bool _notificationRegistered;
 
-    public AudioDeviceService()
+    public AudioDeviceService(Action<Action> postToOwnerThread)
     {
-        _deviceEnumerator = (IMMDeviceEnumerator)Activator.CreateInstance(
-            Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"))!)!;
+        ArgumentNullException.ThrowIfNull(postToOwnerThread);
+
+        _postToOwnerThread = postToOwnerThread;
+        _ownerThreadId = Environment.CurrentManagedThreadId;
+
+        Type enumeratorType = Type.GetTypeFromCLSID(
+            new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"),
+            true)!;
+        object enumerator = Activator.CreateInstance(enumeratorType)!;
+        _deviceEnumerator = (IMMDeviceEnumerator)enumerator;
+        _notificationCallback = new EndpointNotificationCallback(RequestDeviceRefresh);
+
+        try
+        {
+            Marshal.ThrowExceptionForHR(
+                _deviceEnumerator.RegisterEndpointNotificationCallback(_notificationCallback));
+            _notificationRegistered = true;
+        }
+        catch
+        {
+            _notificationCallback.Stop();
+            _notificationCallback.WaitForCallbacks();
+            _notificationCallback.Dispose();
+            Marshal.ReleaseComObject(_deviceEnumerator);
+            throw;
+        }
     }
 
     public event EventHandler? DevicesChanged;
@@ -21,73 +56,277 @@ public sealed class AudioDeviceService : IDisposable
 
     public IReadOnlyList<CaptureDeviceInfo> GetCaptureDevices()
     {
+        VerifyAccess();
+        ThrowIfDisposed();
+
         return _bindings.Values
-            .Select(binding => new CaptureDeviceInfo(binding.Id, binding.DisplayName, binding.IsMuted))
-            .OrderBy(binding => binding.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            .Select(binding => new CaptureDeviceInfo(
+                binding.Id,
+                binding.DisplayName,
+                binding.IsMuted,
+                string.Equals(binding.Id, _defaultCaptureDeviceId, StringComparison.Ordinal)))
+            .OrderBy(device => device.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ToArray();
     }
 
-    public bool AnyDeviceMuted()
+    public AudioMuteState GetMuteState()
     {
-        return _bindings.Values.Any(binding => binding.IsMuted);
+        VerifyAccess();
+        ThrowIfDisposed();
+
+        if (_deviceSetIncomplete)
+        {
+            return AudioMuteState.Incomplete;
+        }
+
+        if (_bindings.Count == 0)
+        {
+            return AudioMuteState.NoDevices;
+        }
+
+        int mutedCount = _bindings.Values.Count(binding => binding.IsMuted);
+        if (mutedCount == 0)
+        {
+            return AudioMuteState.AllUnmuted;
+        }
+
+        return mutedCount == _bindings.Count
+            ? AudioMuteState.AllMuted
+            : AudioMuteState.Mixed;
     }
 
     public void RefreshDevices()
     {
-        Logger.Info("Refreshing capture devices.");
-        var nextBindings = EnumerateCaptureDevices();
-        ClearBindings();
-
-        foreach (var binding in nextBindings)
+        VerifyAccess();
+        ThrowIfDisposed();
+        try
         {
-            _bindings.Add(binding.Id, binding);
+            RefreshDevicesCore(true);
         }
-
-        DevicesChanged?.Invoke(this, EventArgs.Empty);
-    }
-
-    public void SetAllDevicesMuted(bool muted, Guid eventContext)
-    {
-        foreach (var binding in _bindings.Values)
+        catch
         {
-            binding.SetMute(muted, eventContext);
+            MarkDeviceSetIncomplete();
+            throw;
         }
     }
 
-    public bool SetDeviceMuted(string deviceId, bool muted, Guid eventContext)
+    public bool SetAllDevicesMuted(bool muted, Guid eventContext)
     {
-        if (!_bindings.TryGetValue(deviceId, out var binding))
+        VerifyAccess();
+        ThrowIfDisposed();
+
+        bool firstResult = ApplyMuteToAllBindings(muted, eventContext, out bool invalidated);
+        if (!invalidated)
+        {
+            return firstResult && !_deviceSetIncomplete;
+        }
+
+        if (!TryRefreshAfterInvalidation())
         {
             return false;
         }
 
-        binding.SetMute(muted, eventContext);
-        return true;
+        bool retryResult = ApplyMuteToAllBindings(muted, eventContext, out bool retryInvalidated);
+        RaiseDevicesChanged();
+        return retryResult && !retryInvalidated && !_deviceSetIncomplete;
+    }
+
+    public bool SetDeviceMuted(string deviceId, bool muted, Guid eventContext)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
+        VerifyAccess();
+        ThrowIfDisposed();
+
+        if (!_bindings.TryGetValue(deviceId, out DeviceBinding? binding))
+        {
+            return false;
+        }
+
+        try
+        {
+            SetBindingMute(binding, muted, eventContext);
+            return true;
+        }
+        catch (COMException exception) when (exception.HResult == AudclntDeviceInvalidated)
+        {
+            Logger.Error(exception, "Selected audio device was invalidated.");
+        }
+        catch (Exception exception)
+        {
+            Logger.Error(exception, $"Failed to update microphone '{binding.DisplayName}'.");
+            return false;
+        }
+
+        if (!TryRefreshAfterInvalidation())
+        {
+            return false;
+        }
+
+        bool result = false;
+        if (_bindings.TryGetValue(deviceId, out DeviceBinding? refreshedBinding))
+        {
+            try
+            {
+                SetBindingMute(refreshedBinding, muted, eventContext);
+                result = true;
+            }
+            catch (Exception exception)
+            {
+                Logger.Error(exception, $"Failed to retry microphone '{refreshedBinding.DisplayName}'.");
+            }
+        }
+
+        RaiseDevicesChanged();
+        return result;
     }
 
     public void Dispose()
     {
+        VerifyAccess();
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
+        _notificationCallback.Stop();
+        if (_notificationRegistered)
+        {
+            int result = _deviceEnumerator.UnregisterEndpointNotificationCallback(_notificationCallback);
+            if (result < 0)
+            {
+                Logger.Error($"UnregisterEndpointNotificationCallback failed, hr=0x{result:X8}.");
+            }
+
+            _notificationRegistered = false;
+        }
+
+        _notificationCallback.WaitForCallbacks();
+        _notificationCallback.Dispose();
         ClearBindings();
         Marshal.ReleaseComObject(_deviceEnumerator);
     }
 
-    private IReadOnlyList<DeviceBinding> EnumerateCaptureDevices()
+    private bool ApplyMuteToAllBindings(bool muted, Guid eventContext, out bool invalidated)
     {
-        Marshal.ThrowExceptionForHR(
-            _deviceEnumerator.EnumAudioEndpoints(EDataFlow.eCapture, DeviceState.Active, out var collection));
+        bool succeeded = true;
+        invalidated = false;
 
+        foreach (DeviceBinding binding in _bindings.Values)
+        {
+            try
+            {
+                SetBindingMute(binding, muted, eventContext);
+            }
+            catch (COMException exception) when (exception.HResult == AudclntDeviceInvalidated)
+            {
+                invalidated = true;
+                succeeded = false;
+                Logger.Error(exception, $"Microphone '{binding.DisplayName}' was invalidated.");
+            }
+            catch (Exception exception)
+            {
+                succeeded = false;
+                Logger.Error(exception, $"Failed to update microphone '{binding.DisplayName}'.");
+            }
+        }
+
+        return succeeded;
+    }
+
+    private void SetBindingMute(DeviceBinding binding, bool muted, Guid eventContext)
+    {
+        if (binding.SetMute(muted, eventContext))
+        {
+            RaiseDeviceMuteChanged(new AudioMuteChangedEventArgs(binding.Id, muted, eventContext));
+        }
+    }
+
+    private bool TryRefreshAfterInvalidation()
+    {
         try
         {
-            Marshal.ThrowExceptionForHR(collection.GetCount(out var count));
-            var bindings = new List<DeviceBinding>((int)count);
+            RefreshDevicesCore(false);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            MarkDeviceSetIncomplete();
+            Logger.Error(exception, "Failed to refresh microphones after device invalidation.");
+            return false;
+        }
+    }
+
+    private void RefreshDevicesCore(bool raiseEvent)
+    {
+        int nextGeneration = checked(_bindingGeneration + 1);
+        string? nextDefaultDeviceId = ReadDefaultCaptureDeviceId();
+        DeviceEnumerationResult enumeration = EnumerateCaptureDevices(nextGeneration);
+        Dictionary<string, DeviceBinding> nextById = new(StringComparer.Ordinal);
+        bool nextDeviceSetIncomplete = !enumeration.IsComplete;
+
+        foreach (DeviceBinding binding in enumeration.Bindings)
+        {
+            if (!nextById.TryAdd(binding.Id, binding))
+            {
+                nextDeviceSetIncomplete = true;
+                binding.Dispose();
+            }
+        }
+
+        Dictionary<string, DeviceBinding> previousBindings = _bindings;
+        _bindings = nextById;
+        _defaultCaptureDeviceId = nextDefaultDeviceId;
+        _bindingGeneration = nextGeneration;
+        _deviceSetIncomplete = nextDeviceSetIncomplete;
+
+        foreach (DeviceBinding binding in previousBindings.Values)
+        {
+            binding.Dispose();
+        }
+
+        if (raiseEvent)
+        {
+            RaiseDevicesChanged();
+        }
+    }
+
+    private DeviceEnumerationResult EnumerateCaptureDevices(int generation)
+    {
+        Marshal.ThrowExceptionForHR(
+            _deviceEnumerator.EnumAudioEndpoints(EDataFlow.eCapture, DeviceState.Active, out IMMDeviceCollection collection));
+
+        List<DeviceBinding> bindings = [];
+        bool isComplete = true;
+        try
+        {
+            Marshal.ThrowExceptionForHR(collection.GetCount(out uint count));
 
             for (uint index = 0; index < count; index++)
             {
-                Marshal.ThrowExceptionForHR(collection.Item(index, out var device));
-                bindings.Add(CreateBinding(device));
+                Marshal.ThrowExceptionForHR(collection.Item(index, out IMMDevice device));
+
+                try
+                {
+                    DeviceBinding binding = CreateBinding(device, generation);
+                    bindings.Add(binding);
+                }
+                catch (Exception exception)
+                {
+                    isComplete = false;
+                    Logger.Error(exception, "Failed to bind an active capture device.");
+                }
             }
 
-            return bindings;
+            return new DeviceEnumerationResult(bindings, isComplete);
+        }
+        catch
+        {
+            foreach (DeviceBinding binding in bindings)
+            {
+                binding.Dispose();
+            }
+
+            throw;
         }
         finally
         {
@@ -95,23 +334,96 @@ public sealed class AudioDeviceService : IDisposable
         }
     }
 
-    private DeviceBinding CreateBinding(IMMDevice device)
+    private DeviceBinding CreateBinding(IMMDevice device, int generation)
     {
+        IAudioEndpointVolume? endpointVolume = null;
+        EndpointVolumeCallback? callback = null;
+        bool callbackRegistered = false;
+
         try
         {
-            Marshal.ThrowExceptionForHR(device.GetId(out var deviceIdPointer));
-            var deviceId = Marshal.PtrToStringUni(deviceIdPointer) ?? Guid.NewGuid().ToString("D");
-            Marshal.FreeCoTaskMem(deviceIdPointer);
-            var friendlyName = NormalizeDisplayName(ReadFriendlyName(device));
-            Logger.Info($"Binding device '{friendlyName}' ({deviceId}).");
-            var endpointVolume = ActivateEndpointVolume(device);
-            var binding = new DeviceBinding(deviceId, friendlyName, device, endpointVolume, OnDeviceMuteChanged);
-            return binding;
+            string deviceId = ReadDeviceId(device);
+            string displayName = ReadFriendlyNameSafely(device);
+            endpointVolume = ActivateEndpointVolume(device);
+            Marshal.ThrowExceptionForHR(endpointVolume.GetMute(out bool initialMute));
+
+            callback = new EndpointVolumeCallback((isMuted, eventContext) =>
+                PostEndpointMuteNotification(generation, deviceId, isMuted, eventContext));
+            Marshal.ThrowExceptionForHR(endpointVolume.RegisterControlChangeNotify(callback));
+            callbackRegistered = true;
+            Marshal.ThrowExceptionForHR(endpointVolume.GetMute(out initialMute));
+
+            return new DeviceBinding(
+                generation,
+                deviceId,
+                displayName,
+                initialMute,
+                device,
+                endpointVolume,
+                callback);
         }
         catch
         {
+            if (callback is not null)
+            {
+                callback.Stop();
+            }
+
+            if (callbackRegistered && endpointVolume is not null && callback is not null)
+            {
+                endpointVolume.UnregisterControlChangeNotify(callback);
+            }
+
+            if (callback is not null)
+            {
+                callback.WaitForCallbacks();
+                callback.Dispose();
+            }
+
+            if (endpointVolume is not null)
+            {
+                Marshal.ReleaseComObject(endpointVolume);
+            }
+
             Marshal.ReleaseComObject(device);
             throw;
+        }
+    }
+
+    private static string ReadDeviceId(IMMDevice device)
+    {
+        IntPtr deviceIdPointer = IntPtr.Zero;
+        try
+        {
+            Marshal.ThrowExceptionForHR(device.GetId(out deviceIdPointer));
+            string? deviceId = Marshal.PtrToStringUni(deviceIdPointer);
+            if (string.IsNullOrWhiteSpace(deviceId))
+            {
+                throw new InvalidOperationException("Windows returned an empty audio device ID.");
+            }
+
+            return deviceId;
+        }
+        finally
+        {
+            if (deviceIdPointer != IntPtr.Zero)
+            {
+                Marshal.FreeCoTaskMem(deviceIdPointer);
+            }
+        }
+    }
+
+    private static string ReadFriendlyNameSafely(IMMDevice device)
+    {
+        try
+        {
+            string friendlyName = ReadFriendlyName(device).Trim();
+            return string.IsNullOrWhiteSpace(friendlyName) ? "Unknown microphone" : friendlyName;
+        }
+        catch (Exception exception)
+        {
+            Logger.Error(exception, "Failed to read a microphone name.");
+            return "Unknown microphone";
         }
     }
 
@@ -123,12 +435,7 @@ public sealed class AudioDeviceService : IDisposable
         try
         {
             Marshal.ThrowExceptionForHR(device.OpenPropertyStore(StorageMode.Read, out propertyStore));
-            if (propertyStore is null)
-            {
-                return "Unknown microphone";
-            }
-
-            var key = PropertyKeys.DeviceFriendlyName;
+            PropertyKey key = PropertyKeys.DeviceFriendlyName;
             Marshal.ThrowExceptionForHR(propertyStore.GetValue(ref key, out propertyValue));
             return propertyValue.GetString() ?? "Unknown microphone";
         }
@@ -143,10 +450,39 @@ public sealed class AudioDeviceService : IDisposable
         }
     }
 
+    private string? ReadDefaultCaptureDeviceId()
+    {
+        int result = _deviceEnumerator.GetDefaultAudioEndpoint(
+            EDataFlow.eCapture,
+            ERole.eConsole,
+            out IMMDevice defaultDevice);
+        try
+        {
+            if (result == ErrorNotFound)
+            {
+                return null;
+            }
+
+            Marshal.ThrowExceptionForHR(result);
+            return ReadDeviceId(defaultDevice);
+        }
+        finally
+        {
+            if (defaultDevice is not null)
+            {
+                Marshal.ReleaseComObject(defaultDevice);
+            }
+        }
+    }
+
     private static IAudioEndpointVolume ActivateEndpointVolume(IMMDevice device)
     {
-        var iid = typeof(IAudioEndpointVolume).GUID;
-        Marshal.ThrowExceptionForHR(device.Activate(ref iid, ClsCtx.InProcServer, IntPtr.Zero, out var endpointVolumePointer));
+        Guid interfaceId = typeof(IAudioEndpointVolume).GUID;
+        Marshal.ThrowExceptionForHR(device.Activate(
+            ref interfaceId,
+            ClsCtx.InProcServer,
+            IntPtr.Zero,
+            out IntPtr endpointVolumePointer));
 
         try
         {
@@ -161,42 +497,160 @@ public sealed class AudioDeviceService : IDisposable
         }
     }
 
-    private static string NormalizeDisplayName(string rawName)
+    private void PostEndpointMuteNotification(
+        int generation,
+        string deviceId,
+        bool isMuted,
+        Guid eventContext)
     {
-        var openIndex = rawName.LastIndexOf('(');
-        var closeIndex = rawName.LastIndexOf(')');
-        if (openIndex >= 0 && closeIndex > openIndex)
+        if (Volatile.Read(ref _disposeState) != 0)
         {
-            var inner = rawName[(openIndex + 1)..closeIndex].Trim();
-            if (!string.IsNullOrWhiteSpace(inner))
-            {
-                return inner;
-            }
+            return;
         }
 
-        return rawName.Trim();
+        _postToOwnerThread(() => ProcessEndpointMuteNotification(
+            generation,
+            deviceId,
+            isMuted,
+            eventContext));
+    }
+
+    private void ProcessEndpointMuteNotification(
+        int generation,
+        string deviceId,
+        bool isMuted,
+        Guid eventContext)
+    {
+        if (Volatile.Read(ref _disposeState) != 0)
+        {
+            return;
+        }
+
+        VerifyAccess();
+        if (!_bindings.TryGetValue(deviceId, out DeviceBinding? binding)
+            || binding.Generation != generation
+            || binding.IsMuted == isMuted)
+        {
+            return;
+        }
+
+        binding.SetObservedMute(isMuted);
+        RaiseDeviceMuteChanged(new AudioMuteChangedEventArgs(deviceId, isMuted, eventContext));
+    }
+
+    private void RequestDeviceRefresh()
+    {
+        if (Volatile.Read(ref _disposeState) != 0
+            || Interlocked.Exchange(ref _refreshPosted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _postToOwnerThread(ProcessScheduledRefresh);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _refreshPosted, 0);
+        }
+    }
+
+    private void ProcessScheduledRefresh()
+    {
+        Interlocked.Exchange(ref _refreshPosted, 0);
+        if (Volatile.Read(ref _disposeState) != 0)
+        {
+            return;
+        }
+
+        VerifyAccess();
+        try
+        {
+            RefreshDevicesCore(true);
+        }
+        catch (Exception exception)
+        {
+            MarkDeviceSetIncomplete();
+            Logger.Error(exception, "Automatic microphone refresh failed.");
+        }
+    }
+
+    private void RaiseDevicesChanged()
+    {
+        EventHandler? handlers = DevicesChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (Delegate subscriber in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler)subscriber)(this, EventArgs.Empty);
+            }
+            catch (Exception exception)
+            {
+                Logger.Error(exception, "A device-change subscriber failed.");
+            }
+        }
+    }
+
+    private void RaiseDeviceMuteChanged(AudioMuteChangedEventArgs eventArgs)
+    {
+        EventHandler<AudioMuteChangedEventArgs>? handlers = DeviceMuteChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (Delegate subscriber in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler<AudioMuteChangedEventArgs>)subscriber)(this, eventArgs);
+            }
+            catch (Exception exception)
+            {
+                Logger.Error(exception, "A mute-change subscriber failed.");
+            }
+        }
     }
 
     private void ClearBindings()
     {
-        foreach (var binding in _bindings.Values)
+        Dictionary<string, DeviceBinding> bindings = _bindings;
+        _bindings = new Dictionary<string, DeviceBinding>(StringComparer.Ordinal);
+        _deviceSetIncomplete = false;
+
+        foreach (DeviceBinding binding in bindings.Values)
         {
             binding.Dispose();
         }
-
-        _bindings.Clear();
     }
 
-    private void OnDeviceMuteChanged(string deviceId, bool isMuted, Guid eventContext)
+    private void MarkDeviceSetIncomplete()
     {
-        try
+        bool changed = !_deviceSetIncomplete;
+        _deviceSetIncomplete = true;
+        if (changed)
         {
-            DeviceMuteChanged?.Invoke(this, new AudioMuteChangedEventArgs(deviceId, isMuted, eventContext));
+            RaiseDevicesChanged();
         }
-        catch
+    }
+
+    private void VerifyAccess()
+    {
+        if (Environment.CurrentManagedThreadId != _ownerThreadId)
         {
-            // Avoid tearing down the process from COM callback threads.
+            throw new InvalidOperationException("AudioDeviceService must be used from its owner thread.");
         }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeState) != 0, this);
     }
 
     private sealed class DeviceBinding : IDisposable
@@ -204,32 +658,27 @@ public sealed class AudioDeviceService : IDisposable
         private readonly IMMDevice _device;
         private readonly IAudioEndpointVolume _endpointVolume;
         private readonly EndpointVolumeCallback _callback;
+        private bool _disposed;
 
         public DeviceBinding(
+            int generation,
             string id,
             string displayName,
+            bool isMuted,
             IMMDevice device,
             IAudioEndpointVolume endpointVolume,
-            Action<string, bool, Guid> muteChanged)
+            EndpointVolumeCallback callback)
         {
+            Generation = generation;
             Id = id;
             DisplayName = displayName;
+            IsMuted = isMuted;
             _device = device;
             _endpointVolume = endpointVolume;
-            _callback = new EndpointVolumeCallback((isMuted, eventContext) =>
-            {
-                Logger.Info($"Callback received for '{DisplayName}' ({Id}), muted={isMuted}, context={eventContext}.");
-                IsMuted = isMuted;
-                muteChanged(Id, isMuted, eventContext);
-            });
-
-            Marshal.ThrowExceptionForHR(_endpointVolume.GetMute(out var initialMute));
-            IsMuted = initialMute;
-            Logger.Info($"Initial mute for '{DisplayName}' ({Id}) = {IsMuted}.");
-            Logger.Info($"Registering volume callback for '{DisplayName}' ({Id}).");
-            Marshal.ThrowExceptionForHR(_endpointVolume.RegisterControlChangeNotify(_callback));
-            Logger.Info($"Volume callback registered for '{DisplayName}' ({Id}).");
+            _callback = callback;
         }
+
+        public int Generation { get; }
 
         public string Id { get; }
 
@@ -237,34 +686,133 @@ public sealed class AudioDeviceService : IDisposable
 
         public bool IsMuted { get; private set; }
 
-        public void SetMute(bool muted, Guid eventContext)
+        public bool SetMute(bool muted, Guid eventContext)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (IsMuted == muted)
             {
-                return;
+                return false;
             }
 
-            Logger.Info($"SetMute '{DisplayName}' ({Id}) => {muted}, context={eventContext}.");
             Marshal.ThrowExceptionForHR(_endpointVolume.SetMute(muted, ref eventContext));
+            IsMuted = muted;
+            return true;
+        }
+
+        public void SetObservedMute(bool muted)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             IsMuted = muted;
         }
 
         public void Dispose()
         {
-            Logger.Info($"Disposing binding for '{DisplayName}' ({Id}).");
-            var hr = _endpointVolume.UnregisterControlChangeNotify(_callback);
-            if (hr < 0)
+            if (_disposed)
             {
-                Logger.Error($"UnregisterControlChangeNotify failed for '{DisplayName}' ({Id}), hr=0x{hr:X8}.");
+                return;
             }
+
+            _disposed = true;
+            _callback.Stop();
+            int result = _endpointVolume.UnregisterControlChangeNotify(_callback);
+            if (result < 0)
+            {
+                Logger.Error($"UnregisterControlChangeNotify failed for '{DisplayName}', hr=0x{result:X8}.");
+            }
+
+            _callback.WaitForCallbacks();
+            _callback.Dispose();
             Marshal.ReleaseComObject(_endpointVolume);
             Marshal.ReleaseComObject(_device);
         }
     }
 
+    private abstract class CallbackGate : IDisposable
+    {
+        private const int StoppingFlag = 1 << 30;
+        private const int CallbackCountMask = StoppingFlag - 1;
+        private readonly ManualResetEventSlim _callbacksDrained = new(false);
+        private int _state;
+
+        protected int Invoke(Action action)
+        {
+            if (!TryEnter())
+            {
+                return 0;
+            }
+
+            try
+            {
+                action();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Exit();
+            }
+
+            return 0;
+        }
+
+        public void Stop()
+        {
+            int previousState = Interlocked.Or(ref _state, StoppingFlag);
+            if ((previousState & CallbackCountMask) == 0)
+            {
+                _callbacksDrained.Set();
+            }
+        }
+
+        public void WaitForCallbacks()
+        {
+            _callbacksDrained.Wait();
+        }
+
+        public void Dispose()
+        {
+            _callbacksDrained.Dispose();
+        }
+
+        private bool TryEnter()
+        {
+            while (true)
+            {
+                int state = Volatile.Read(ref _state);
+                if ((state & StoppingFlag) != 0)
+                {
+                    return false;
+                }
+
+                int nextState = checked(state + 1);
+                if (Interlocked.CompareExchange(ref _state, nextState, state) != state)
+                {
+                    continue;
+                }
+
+                return true;
+            }
+        }
+
+        private void Exit()
+        {
+            int state = Interlocked.Decrement(ref _state);
+            if ((state & StoppingFlag) != 0
+                && (state & CallbackCountMask) == 0)
+            {
+                _callbacksDrained.Set();
+            }
+        }
+    }
+
+    private sealed record DeviceEnumerationResult(
+        List<DeviceBinding> Bindings,
+        bool IsComplete);
+
     [ComVisible(true)]
     [ClassInterface(ClassInterfaceType.None)]
-    private sealed class EndpointVolumeCallback : IAudioEndpointVolumeCallback
+    private sealed class EndpointVolumeCallback : CallbackGate, IAudioEndpointVolumeCallback
     {
         private readonly Action<bool, Guid> _onNotify;
 
@@ -275,15 +823,58 @@ public sealed class AudioDeviceService : IDisposable
 
         public int OnNotify(IntPtr notifyData)
         {
-            Logger.Info($"OnNotify entered, ptr=0x{notifyData.ToInt64():X}.");
-            var eventContextBytes = new byte[16];
-            Marshal.Copy(notifyData, eventContextBytes, 0, eventContextBytes.Length);
-            var eventContext = new Guid(eventContextBytes);
-            var muted = Marshal.ReadInt32(notifyData, 16) != 0;
+            return Invoke(() =>
+            {
+                if (notifyData == IntPtr.Zero)
+                {
+                    return;
+                }
 
-            _onNotify(muted, eventContext);
-            Logger.Info("OnNotify completed.");
-            return 0;
+                AudioVolumeNotificationData notification =
+                    Marshal.PtrToStructure<AudioVolumeNotificationData>(notifyData);
+                _onNotify(notification.Muted != 0, notification.EventContext);
+            });
+        }
+    }
+
+    [ComVisible(true)]
+    [ClassInterface(ClassInterfaceType.None)]
+    private sealed class EndpointNotificationCallback : CallbackGate, IMMNotificationClient
+    {
+        private readonly Action _onDevicesChanged;
+
+        public EndpointNotificationCallback(Action onDevicesChanged)
+        {
+            _onDevicesChanged = onDevicesChanged;
+        }
+
+        public int OnDeviceStateChanged(string deviceId, DeviceState newState)
+        {
+            return Invoke(_onDevicesChanged);
+        }
+
+        public int OnDeviceAdded(string deviceId)
+        {
+            return Invoke(_onDevicesChanged);
+        }
+
+        public int OnDeviceRemoved(string deviceId)
+        {
+            return Invoke(_onDevicesChanged);
+        }
+
+        public int OnDefaultDeviceChanged(EDataFlow dataFlow, ERole role, string? defaultDeviceId)
+        {
+            return dataFlow is EDataFlow.eCapture or EDataFlow.eAll
+                ? Invoke(_onDevicesChanged)
+                : 0;
+        }
+
+        public int OnPropertyValueChanged(string deviceId, PropertyKey key)
+        {
+            return key.Equals(PropertyKeys.DeviceFriendlyName)
+                ? Invoke(_onDevicesChanged)
+                : 0;
         }
     }
 }

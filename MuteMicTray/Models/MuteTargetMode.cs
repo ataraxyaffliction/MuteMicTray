@@ -1,6 +1,6 @@
 namespace MuteMicTray.Models;
 
-public enum MuteTargetMode
+internal enum MuteTargetMode
 {
     SelectedDevice = 0,
     AllDevices = 1
